@@ -1,82 +1,58 @@
 #!/usr/bin/env bash
+# --------------------------------------------------------------------------
+# Script:  hypr-toggle-browser.sh
+# Purpose: Focus or Launch a single browser instance in Hyprland
+# --------------------------------------------------------------------------
 
-# browser_toggle.sh - Hyprland browser toggler
-# Usage: ./browser_toggle.sh <browser-commands...>
-# Selects first installed browser from args, focuses existing window,
-# checks running process, or launches via hyprctl.
-
-# --- User configuration: browser mappings ---
-# Map browser command to its window class (used by hyprctl).
-# To add a new browser:
-#   1. Find its window class: run 'hyprctl clients' when a window is open,
-#      look for the "class" field (e.g., "firefox").
-#   2. Add an entry here: ["command-name"]="class-name"
-declare -A browser_classes=(
-    ["zen-browser"]="zen"
-    ["floorp"]="floorp"
-    ["waterfox"]="waterfox"
-    ["brave"]="brave-browser"
-    ["google-chrome-stable"]="google-chrome"
-    ["firefox"]="firefox"
-    ["microsoft-edge-stable"]="msedge"
-    ["vivaldi-stable"]="vivaldi-stable"
-    ["librewolf"]="librewolf"
-    ["chromium"]="chromium"
-    ["opera"]="opera"
-    ["helium"]="helium"
+# --- CONFIGURATION ---
+declare -A BROWSER_SPECS=(
+    ["zen-browser"]="zen:zen-bin,zen"
+    ["floorp"]="floorp:floorp"
+    ["waterfox"]="waterfox:waterfox-bin,waterfox"
+    ["brave-browser"]="brave-browser:brave-browser,brave"
+    ["google-chrome-stable"]="google-chrome:chrome"
+    ["firefox"]="firefox:firefox,firefox-esr"
+    ["microsoft-edge-stable"]="msedge:microsoft-edge,msedge"
+    ["vivaldi-stable"]="vivaldi-stable:vivaldi-bin,vivaldi"
+    ["librewolf"]="librewolf:librewolf"
+    ["chromium"]="chromium:chromium,chromium-browser"
+    ["opera"]="opera:opera"
+    ["helium"]="helium:helium"
 )
 
-# Map browser command to its exact process name (used by pgrep -x).
-# To add a new browser:
-#   1. Find the process name: run 'pgrep -x <name>' or check 'ps aux | grep browser'
-#      The name must match exactly (e.g., "firefox", not "firefox-bin").
-#   2. Add an entry here: ["command-name"]="process-name"
-declare -A browser_procs=(
-    ["zen-browser"]="zen-bin"
-    ["floorp"]="floorp"
-    ["waterfox"]="waterfox-bin"
-    ["brave"]="brave"
-    ["google-chrome-stable"]="chrome"
-    ["firefox"]="firefox"
-    ["microsoft-edge-stable"]="msedge"
-    ["vivaldi-stable"]="vivaldi-bin"
-    ["librewolf"]="librewolf"
-    ["chromium"]="chromium"
-    ["opera"]="opera"
-    ["helium"]="helium"
-)
+# --- PRE-FLIGHT ---
+[[ -z "$1" ]] && exit 0
+if ! command -v jq &>/dev/null; then exit 1; fi
 
-# --- Phase 1: Choose first installed browser from arguments ---
-target_cmd=""
+SELECTED=""
 for cmd in "$@"; do
-    [[ -z "$cmd" ]] && continue
-    if command -v "$cmd" >/dev/null 2>&1; then
-        target_cmd="$cmd"
-        break
+    if command -v "$cmd" &>/dev/null; then
+        SELECTED="$cmd"; break
     fi
 done
-[[ -z "$target_cmd" ]] && exit 1
+[[ -z "$SELECTED" ]] && exit 0
 
-# Fallback to command name if not in maps
-class="${browser_classes[$target_cmd]:-$target_cmd}"
-proc="${browser_procs[$target_cmd]:-$target_cmd}"
+# Extract specifications
+SPEC="${BROWSER_SPECS[$SELECTED]:-$SELECTED:$SELECTED}"
+IFS=':' read -r WIN_CLASS PROC_CANDIDATES <<< "$SPEC"
+IFS=',' read -ra PROC_LIST <<< "$PROC_CANDIDATES"
 
-# --- Phase 2: Single-pass client query (address & workspace) ---
-read -r addr ws <<< "$(hyprctl clients -j | jq -r --arg cls "$class" \
-    '.[] | select(.class == $cls) | "\(.address) \(.workspace.id)"' | head -n1)"
+# --- CORE LOGIC: SINGLE WINDOW FOCUS ---
+# Fetch the first matching window's address and workspace ID
+TARGET_WIN=$(hyprctl clients -j | jq -r ".[] | select(.class == \"$WIN_CLASS\") | \"\(.address) \(.workspace.id)\"" | head -n 1)
 
-# If window exists, focus it
-if [[ -n "$addr" && "$addr" != "null" ]]; then
-    hyprctl dispatch workspace "$ws" >/dev/null
-    hyprctl dispatch focuswindow "address:$addr" >/dev/null
+if [[ -n "$TARGET_WIN" ]]; then
+    read -r ADDR WS_ID <<< "$TARGET_WIN"
+    # Use batch mode to switch workspace and focus in one IPC call
+    hyprctl --batch "dispatch workspace $WS_ID ; dispatch focuswindow address:$ADDR" >/dev/null 2>&1
     exit 0
 fi
 
-# --- Phase 3: If process already running (no window), exit silently ---
-if pgrep -x "$proc" >/dev/null; then
-    exit 0
-fi
+# --- PHASE 2: PROCESS CHECK ---
+# Avoid re-launching if the process exists but no window is mapped yet
+for p in "${PROC_LIST[@]}"; do
+    pgrep -u "$USER" -x "$p" &>/dev/null && exit 0
+done
 
-# --- Phase 4: Launch browser via Hyprland ---
-hyprctl dispatch exec "$target_cmd"
-exit 0
+# --- PHASE 3: EXECUTION ---
+hyprctl dispatch exec "$SELECTED" >/dev/null 2>&1
